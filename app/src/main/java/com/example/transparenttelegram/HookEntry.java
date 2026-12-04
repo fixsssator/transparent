@@ -16,6 +16,7 @@ import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -55,10 +56,9 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  *  B. Фон чата.
  *     Обои чата рисует вложенный View внутри SizeNotifierFrameLayout (в 12.10.6 -- cw0),
  *     и только пока флаг skipBackgroundDrawing == false (проверено по байткоду: при true onDraw
- *     пропускает весь блок отрисовки обоев). Класс ищется структурно: класс пакета
- *     org.telegram.ui.Components, у которого есть метод setSkipBackgroundDrawing(boolean)
- *     (имя метода R8 не переименовывает). На нём: аргумент принудительно true, плюс true
- *     ставится при onAttachedToWindow.
+ *     пропускает весь блок отрисовки обоев). Класс ищется структурно: View-класс с методом
+ *     setSkipBackgroundDrawing(boolean) (имя метода R8 не переименовывает). На нём: аргумент
+ *     принудительно true, плюс true ставится при onAttachedToWindow.
  *
  *  C. Прозрачность панелей отдельно.
  *     Для ключей из PANEL_NAMES альфа принудительно опускается до PANEL_ALPHA
@@ -73,12 +73,28 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  *     на "маленьком" канвасе (высота <= GLASS_PANEL_MAX_HEIGHT_FRACTION от высоты экрана) режется до
  *     GLASS_FILL_ALPHA (0x00 -- заливки нет вообще), а на больших канвасах остаётся прежний потолок.
  *
- * Остальное как в v4: Theme = класс org.telegram.ui.ActionBar с максимумом static int-полей,
+ *  E. (v22) Поиск классов НЕ зависит от пакетов.
+ *     Разбор dex оригинального Telegram 13.4.3 и беты 13.4.4 показал: R8 с repackageclasses
+ *     выкладывает почти все классы приложения (15+ тысяч) в ДЕФОЛТНЫЙ пакет, а org.telegram.ui.ActionBar.*
+ *     и org.telegram.ui.Components.* там пусты. В AyuGram пакеты сохранены -- поэтому там всё работало.
+ *     В 13.4.x (проверено по dex):
+ *       - Theme (896 static int-полей) -- класс в дефолтном пакете (hhb в 13.4.3, wtb в 13.4.4);
+ *         внутри все три точки входа на месте: w0(boolean[],int,boolean), v0(int,<interface>), p1(F,I)I;
+ *       - карта "ключ -> имя" -- static ()SparseArray в отдельном маленьком классе (2 поля, 4 метода,
+ *         в classes3.dex), а не в Theme;
+ *       - SizeNotifierFrameLayout -- дефолтный пакет (fga / psa), extends FrameLayout, с
+ *         setSkipBackgroundDrawing(Z) и drawBlurRect(Canvas,F,Rect,Paint,Z[,I]).
+ *     Из-за пустых пакетов Theme не находился, getColor-хуки не ставились, цвета "windowBackgroundWhite"
+ *     и т.п. оставались непрозрачными (на них нет альфы), а обои чата не отключались -- отсюда белая пелена.
+ *     Теперь поиск двухступенчатый: сначала быстрый путь по старым пакетам (AyuGram -- поведение
+ *     не изменилось), и только если ничего не найдено -- полный структурный проход по всем классам
+ *     приложения (дефолтный пакет + org.telegram.*, без TL-классов), результат кэшируется.
+ *
+ * Остальное как в v4: Theme = класс с максимумом static int-полей,
  * карта "ключ -> имя" -- static SparseArray-метод без аргументов со строкой "windowBackgroundWhite".
  *
- * Что сломает модуль: смена пакетов org.telegram.ui.ActionBar / org.telegram.ui.Components,
- * переименование LaunchActivity, изменение строк ключей темы или имени setSkipBackgroundDrawing.
- * Всё это видно в логе Xposed по префиксу [TT].
+ * Что сломает модуль: переименование LaunchActivity, изменение строк ключей темы или имени
+ * setSkipBackgroundDrawing. Всё это видно в логе Xposed по префиксу [TT].
  */
 public class HookEntry implements IXposedHookLoadPackage {
 
@@ -103,9 +119,9 @@ public class HookEntry implements IXposedHookLoadPackage {
      * сразу было видно, какая именно сборка тестируется, без сверки с файлом вручную.
      * Формат свободный, главное -- чтобы отличалось от предыдущего значения.
      */
-    private static final String MODULE_VERSION = "v21 (2026-10-19: глушатся drawBlurRect(Canvas,float,Rect,Paint,boolean) "
-            + "у SizeNotifierFrameLayout и наследников -- блюр-плашка под шапкой списка чатов; "
-            + "ищутся структурно по сигнатуре, без имён R8)";
+    private static final String MODULE_VERSION = "v22 (2026-12-04: поиск Theme/карты ключей/SizeNotifier не зависит "
+            + "от пакетов -- фикс белой пелены в оригинальном Telegram 13.4.3 и бете 13.4.4, где классы "
+            + "лежат в дефолтном пакете; быстрый путь по org.telegram.ui.* сохранён для AyuGram)";
 
     /**
      * Диагностический рубильник для нативного SIGSEGV-краша AyuGram (com.exteragram.messenger
@@ -139,7 +155,7 @@ public class HookEntry implements IXposedHookLoadPackage {
      */
     private static final int PANEL_ALPHA = 0x10;
 
-    /** Минимум static int-полей у класса Theme (в реальности ~850). */
+    /** Минимум static int-полей у класса Theme (в реальности ~850-900). */
     private static final int THEME_MIN_STATIC_INTS = 200;
 
     /** Имена ключей темы (строки, R8 их не трогает). */
@@ -168,7 +184,19 @@ public class HookEntry implements IXposedHookLoadPackage {
     };
     private static final String KEY_MARKER = "windowBackgroundWhite";
 
+    /**
+     * (v22) Предел размера "карты ключей" при полном проходе: у holder-класса в 13.4.x всего
+     * 2 поля и 4 метода. Берём с запасом, чтобы не дёргать рефлексией и не вызывать случайные
+     * static-методы у тысяч больших классов.
+     */
+    private static final int KEY_MAP_HOLDER_MAX_FIELDS = 8;
+    private static final int KEY_MAP_HOLDER_MAX_METHODS = 12;
+
     private static volatile List<Class<?>> uiClasses = null;
+    /** (v22) Кэш полного списка классов приложения; строится только если быстрый путь ничего не нашёл. */
+    private static volatile List<Class<?>> allAppClassesCache = null;
+    private static final Object ALL_CLASSES_LOCK = new Object();
+    private static volatile ClassLoader appClassLoader = null;
 
     private static volatile Set<Integer> backgroundKeys = null;
     private static volatile Set<Integer> textKeys = null;
@@ -184,9 +212,14 @@ public class HookEntry implements IXposedHookLoadPackage {
     // Структурный поиск
     // =====================================================================
 
-    /** Верхнеуровневые классы пакета (без вложенных), БЕЗ запуска <clinit>. */
-    private static List<Class<?>> listClasses(ClassLoader cl, String prefix) {
-        List<Class<?>> out = new ArrayList<>();
+    /**
+     * Перечисляет имена классов из всех dex загрузчика (БЕЗ загрузки классов).
+     * filterPrefix == null -- "классы приложения": дефолтный пакет (имя без точки, R8-repackage)
+     * и org.telegram.*, кроме TL-слоя (org.telegram.tgnet.*) -- там тысячи классов-схем в
+     * необфусцированных сборках, и среди них нет ни Theme, ни View.
+     */
+    private static List<String> listClassNames(ClassLoader cl, String filterPrefix) {
+        List<String> out = new ArrayList<>();
         try {
             Object pathList = XposedHelpers.getObjectField(cl, "pathList");
             Object[] elements = (Object[]) XposedHelpers.getObjectField(pathList, "dexElements");
@@ -196,18 +229,58 @@ public class HookEntry implements IXposedHookLoadPackage {
                 Enumeration<String> en = ((DexFile) df).entries();
                 while (en.hasMoreElements()) {
                     String name = en.nextElement();
-                    if (!name.startsWith(prefix) || name.indexOf('$') >= 0) continue;
-                    try {
-                        // initialize=false: не форсируем <clinit>, иначе Theme упадёт раньше времени
-                        out.add(Class.forName(name, false, cl));
-                    } catch (Throwable ignored) {
+                    if (name.indexOf('$') >= 0) continue;
+                    if (filterPrefix != null) {
+                        if (!name.startsWith(filterPrefix)) continue;
+                    } else {
+                        boolean defaultPkg = name.indexOf('.') < 0;
+                        boolean tg = name.startsWith("org.telegram.") && !name.startsWith("org.telegram.tgnet.");
+                        if (!defaultPkg && !tg) continue;
                     }
+                    out.add(name);
                 }
             }
         } catch (Throwable t) {
-            XposedBridge.log("[TT] listClasses(" + prefix + ") failed: " + t);
+            XposedBridge.log("[TT] listClassNames(" + filterPrefix + ") failed: " + t);
         }
         return out;
+    }
+
+    /** Верхнеуровневые классы (без вложенных), БЕЗ запуска <clinit>. */
+    private static List<Class<?>> loadClasses(ClassLoader cl, List<String> names) {
+        List<Class<?>> out = new ArrayList<>(names.size());
+        for (String name : names) {
+            try {
+                // initialize=false: не форсируем <clinit>, иначе Theme упадёт раньше времени
+                out.add(Class.forName(name, false, cl));
+            } catch (Throwable ignored) {
+            }
+        }
+        return out;
+    }
+
+    /** Классы пакета (быстрый путь: для AyuGram и других сборок без repackage). */
+    private static List<Class<?>> listClasses(ClassLoader cl, String prefix) {
+        return loadClasses(cl, listClassNames(cl, prefix));
+    }
+
+    /**
+     * (v22) Все классы приложения без привязки к пакетам. Дорого (15+ тысяч имён в 13.4.x),
+     * поэтому вызывается только как запасной путь и кэшируется.
+     */
+    private static List<Class<?>> listAllAppClasses(ClassLoader cl) {
+        List<Class<?>> cached = allAppClassesCache;
+        if (cached != null) return cached;
+        synchronized (ALL_CLASSES_LOCK) {
+            if (allAppClassesCache != null) return allAppClassesCache;
+            long t0 = System.currentTimeMillis();
+            List<String> names = listClassNames(cl, null);
+            List<Class<?>> classes = loadClasses(cl, names);
+            XposedBridge.log("[TT] полный проход по классам приложения: имён=" + names.size()
+                    + ", загружено=" + classes.size() + ", " + (System.currentTimeMillis() - t0) + " мс");
+            allAppClassesCache = classes;
+            return classes;
+        }
     }
 
     private static Class<?> findThemeClass(List<Class<?>> classes) {
@@ -216,6 +289,7 @@ public class HookEntry implements IXposedHookLoadPackage {
         for (Class<?> c : classes) {
             int cnt = 0;
             try {
+                if (c.isInterface()) continue;
                 for (Field f : c.getDeclaredFields()) {
                     if (f.getType() == int.class && Modifier.isStatic(f.getModifiers())) cnt++;
                 }
@@ -231,7 +305,8 @@ public class HookEntry implements IXposedHookLoadPackage {
             XposedBridge.log("[TT] Theme class = " + best.getName() + " (static ints: " + bestCount + ")");
             return best;
         }
-        XposedBridge.log("[TT] Theme class не найден (max static ints = " + bestCount + ")");
+        XposedBridge.log("[TT] Theme class не найден (max static ints = " + bestCount + ", классов: "
+                + classes.size() + ")");
         return null;
     }
 
@@ -250,7 +325,7 @@ public class HookEntry implements IXposedHookLoadPackage {
 
     /**
      * Все точки входа getColor:
-     *  - корневой: static int-метод с boolean[] и одним int (в 12.10.6 -- w0);
+     *  - корневой: static int-метод с boolean[] и одним int (в 12.10.6 -- w0, в 13.4.x тоже w0);
      *  - вариант с провайдером ресурсов: static int-метод (int, <interface>) (в 12.10.6 -- v0);
      *    именно им пользуются чат и стеклянные панели;
      *  - запасной вариант, если корневого нет: static (I)I.
@@ -294,12 +369,21 @@ public class HookEntry implements IXposedHookLoadPackage {
         return result;
     }
 
-    /** Ищет static no-arg метод -> SparseArray с "windowBackgroundWhite" и возвращает имя->ключ. */
-    private static Map<String, Integer> findNameToKeyMap(List<Class<?>> classes) {
+    /**
+     * Ищет static no-arg метод -> SparseArray с "windowBackgroundWhite" и возвращает имя->ключ.
+     * strict == true -- полный проход по всем классам приложения: пропускаем всё, что не похоже на
+     * маленький holder (мало полей/методов), чтобы не вызывать случайные static-методы.
+     */
+    private static Map<String, Integer> findNameToKeyMap(List<Class<?>> classes, boolean strict) {
         for (Class<?> c : classes) {
             Method[] ms;
             try {
+                if (c.isInterface()) continue;
+                if (strict) {
+                    if (c.getDeclaredFields().length > KEY_MAP_HOLDER_MAX_FIELDS) continue;
+                }
                 ms = c.getDeclaredMethods();
+                if (strict && ms.length > KEY_MAP_HOLDER_MAX_METHODS) continue;
             } catch (Throwable t) {
                 continue;
             }
@@ -350,7 +434,16 @@ public class HookEntry implements IXposedHookLoadPackage {
                     keysResolveFailed = true;
                     return;
                 }
-                Map<String, Integer> nameToKey = findNameToKeyMap(classes);
+                // 1. Быстрый путь: уже собранный список (пакет ActionBar или, если он пуст, все классы).
+                Map<String, Integer> nameToKey = findNameToKeyMap(classes, false);
+
+                // 2. (v22) Запасной путь: карта в отдельном holder-классе вне пакета ActionBar.
+                if (nameToKey == null) {
+                    ClassLoader cl = appClassLoader;
+                    if (cl != null) {
+                        nameToKey = findNameToKeyMap(listAllAppClasses(cl), true);
+                    }
+                }
                 if (nameToKey == null) {
                     keysResolveFailed = true;
                     XposedBridge.log("[TT] карта ключей не найдена -- getColor-хук не будет патчить цвета. "
@@ -416,14 +509,26 @@ public class HookEntry implements IXposedHookLoadPackage {
     private static final WeakHashMap<Object, Boolean> SKIP_APPLIED = new WeakHashMap<>();
 
     private static Class<?> findSkipBackgroundClass(ClassLoader cl) {
-        // 1. Необфусцированное имя (стабильные сборки, форки).
+        // 1. Необфусцированное имя (стабильные сборки без R8, форки).
         Class<?> direct = XposedHelpers.findClassIfExists(SIZE_NOTIFIER_NAME, cl);
         if (direct != null && hasSkipMethod(direct)) return direct;
 
-        // 2. Структурно: класс-View в org.telegram.ui.Components с методом setSkipBackgroundDrawing(boolean).
+        // 2. Структурно, быстрый путь: класс-View в org.telegram.ui.Components с методом
+        //    setSkipBackgroundDrawing(boolean) (AyuGram и сборки с сохранёнными пакетами).
         for (Class<?> k : listClasses(cl, COMPONENTS_PKG)) {
             try {
                 if (!View.class.isAssignableFrom(k)) continue;
+                if (hasSkipMethod(k)) return k;
+            } catch (Throwable ignored) {
+            }
+        }
+
+        // 3. (v22) Структурно, без привязки к пакету: в 13.4.x SizeNotifierFrameLayout лежит в
+        //    дефолтном пакете (fga/psa) и extends FrameLayout. Сначала дешёвая проверка
+        //    наследования, и только у FrameLayout-потомков -- поиск метода.
+        for (Class<?> k : listAllAppClasses(cl)) {
+            try {
+                if (!FrameLayout.class.isAssignableFrom(k)) continue;
                 if (hasSkipMethod(k)) return k;
             } catch (Throwable ignored) {
             }
@@ -481,7 +586,8 @@ public class HookEntry implements IXposedHookLoadPackage {
 
     /**
      * Ищет static int-метод Theme с сигнатурой (float, int) или (int, float) -- в 12.10.6
-     * это i6.l1(F,I)I, alpha-blend хелпер: множит альфу цвета на float-коэффициент.
+     * это i6.l1(F,I)I, в 13.4.x -- p1(F,I)I: alpha-blend хелпер, множит альфу цвета на
+     * float-коэффициент.
      * Стеклянные панели считают итоговый цвет тонировки через
      * dh.b.d(): i6.v0(key, provider) -> i6.l1(intensity, color) -> кэшируется в поле.
      * Первый шаг (v0) уже патчится через hookColorMethod, но если intensity > 1 или
@@ -885,6 +991,7 @@ public class HookEntry implements IXposedHookLoadPackage {
 
         final String packageName = lpparam.packageName;
         final ClassLoader cl = lpparam.classLoader;
+        appClassLoader = cl;
         logVersionBanner(packageName);
 
         // ---------- 1. LaunchActivity: окно ----------
@@ -931,11 +1038,19 @@ public class HookEntry implements IXposedHookLoadPackage {
 
         // ---------- 2. Theme.getColor: структурный поиск ----------
         try {
+            // Быстрый путь: пакет ActionBar (AyuGram и сборки без repackage).
             List<Class<?>> classes = listClasses(cl, ACTIONBAR_PKG);
-            uiClasses = classes;
             XposedBridge.log("[TT] классов в " + ACTIONBAR_PKG + ": " + classes.size());
+            Class<?> themeClass = classes.isEmpty() ? null : findThemeClass(classes);
 
-            Class<?> themeClass = findThemeClass(classes);
+            // (v22) Запасной путь: R8 repackage -- классы Theme/holder лежат в дефолтном пакете.
+            if (themeClass == null) {
+                XposedBridge.log("[TT] Theme не найден в " + ACTIONBAR_PKG + " -- полный проход по классам приложения");
+                classes = listAllAppClasses(cl);
+                themeClass = findThemeClass(classes);
+            }
+            uiClasses = classes;
+
             if (themeClass != null) {
                 List<Method> getColors = findGetColorMethods(themeClass);
                 if (getColors.isEmpty()) {
@@ -1286,6 +1401,8 @@ public class HookEntry implements IXposedHookLoadPackage {
      * Поэтому глушим сам метод. Ищется структурно: void-метод с параметрами
      * (Canvas, float, Rect, Paint, boolean[, float|int]) у любого FrameLayout-наследника, который
      * попал в дерево View. false -- вернуть оригинальную отрисовку баннеров.
+     * (v22) В 13.4.x проверено по dex: метод называется I/J (имя drawBlurRect вырезано R8), сигнатуры
+     * те же -- (Canvas,F,Rect,Paint,Z) и (Canvas,F,Rect,Paint,Z,I), так что поиск по сигнатуре работает.
      */
     private static final boolean NEUTRALIZE_BLUR_RECT_BARS = true;
     private static final Set<Class<?>> blurRectChecked =
@@ -1309,7 +1426,7 @@ public class HookEntry implements IXposedHookLoadPackage {
         if (!NEUTRALIZE_BLUR_RECT_BARS) return;
         if (!blurRectChecked.add(viewClass)) return;
         Class<?> k = viewClass;
-        while (k != null && k != android.widget.FrameLayout.class && k != Object.class) {
+        while (k != null && k != FrameLayout.class && k != Object.class) {
             try {
                 for (Method m : k.getDeclaredMethods()) {
                     if (!isBlurRectSignature(m)) continue;
@@ -1542,7 +1659,7 @@ public class HookEntry implements IXposedHookLoadPackage {
             return;
         }
 
-        if (view instanceof android.widget.FrameLayout) {
+        if (view instanceof FrameLayout) {
             maybeHookBlurRect(view.getClass());
         }
 
