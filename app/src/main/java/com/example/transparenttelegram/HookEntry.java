@@ -18,6 +18,7 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -90,6 +91,18 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  *     не изменилось), и только если ничего не найдено -- полный структурный проход по всем классам
  *     приложения (дефолтный пакет + org.telegram.*, без TL-классов), результат кэшируется.
  *
+ *  F. (v23) Убираем "таблетки" стекла у верхних панелей чата (кнопка назад, имя, звонок/меню, закреп).
+ *     По скриншотам: в оригинальном Telegram они рисовались чёрными непрозрачными, в бете -- прозрачными,
+ *     но с кривой кромкой (rim/обводка шейдера стекла). В AyuGram таких таблеток нет вообще, текст лежит
+ *     прямо на обоях. Разбор dex 13.4.3/13.4.4: таблетку рисует Drawable-фон (в 13.4.4 -- ll25 с
+ *     RenderNode-эффектом k25 и шейдером background_color_premultiplied/shader_offset; плюс fm0 с
+ *     va6 -- foreground_color_premultiplied), то есть класс Drawable, имена R8-обфусцированы. Поэтому
+ *     класс не ищется по имени: при первом вызове RuntimeShader.setFloatUniform по стеку берутся
+ *     классы-Drawable (потомки android.graphics.drawable.Drawable), и у них глушится draw(Canvas),
+ *     но только если хост-View лежит в верхней части окна (PILL_TOP_FRACTION). Нижняя панель ввода,
+ *     вкладки и всё остальное не трогаются. Работает только для оригинального Telegram и беты
+ *     (пакеты org.telegram.messenger*): AyuGram "идеальный", его поведение не меняется.
+ *
  * Остальное как в v4: Theme = класс с максимумом static int-полей,
  * карта "ключ -> имя" -- static SparseArray-метод без аргументов со строкой "windowBackgroundWhite".
  *
@@ -119,9 +132,9 @@ public class HookEntry implements IXposedHookLoadPackage {
      * сразу было видно, какая именно сборка тестируется, без сверки с файлом вручную.
      * Формат свободный, главное -- чтобы отличалось от предыдущего значения.
      */
-    private static final String MODULE_VERSION = "v22 (2026-12-04: поиск Theme/карты ключей/SizeNotifier не зависит "
-            + "от пакетов -- фикс белой пелены в оригинальном Telegram 13.4.3 и бете 13.4.4, где классы "
-            + "лежат в дефолтном пакете; быстрый путь по org.telegram.ui.* сохранён для AyuGram)";
+    private static final String MODULE_VERSION = "v23 (2026-12-04: глушатся Drawable-таблетки стекла у верхних панелей чата "
+            + "в оригинале и бете -- класс определяется по стеку вызова RuntimeShader, без имён R8; "
+            + "AyuGram не затрагивается; v22: поиск Theme/карты ключей/SizeNotifier без привязки к пакетам)";
 
     /**
      * Диагностический рубильник для нативного SIGSEGV-краша AyuGram (com.exteragram.messenger
@@ -191,6 +204,25 @@ public class HookEntry implements IXposedHookLoadPackage {
      */
     private static final int KEY_MAP_HOLDER_MAX_FIELDS = 8;
     private static final int KEY_MAP_HOLDER_MAX_METHODS = 12;
+
+    /**
+     * (v23) true -- убирать Drawable-"таблетки" стекла у верхних панелей чата в оригинале и бете.
+     * false -- оставить как в v22 (в бете будет кривая обводка, в оригинале чёрные таблетки).
+     */
+    private static final boolean REMOVE_TOP_GLASS_PILLS = true;
+    /** Хост-View, чей центр выше этой доли высоты окна, считается верхней панелью (шапка, закреп). */
+    private static final float PILL_TOP_FRACTION = 0.25f;
+    /** Сколько вызовов RuntimeShader разбирать по стеку, чтобы найти классы Drawable-таблеток. */
+    private static final int PILL_LEARN_STACK_BUDGET = 400;
+    /** Включается только для оригинала/беты (не для AyuGram и других форков). */
+    private static volatile boolean pillRemovalEnabled = false;
+    private static final AtomicInteger pillLearnBudget = new AtomicInteger(PILL_LEARN_STACK_BUDGET);
+    private static final AtomicInteger pillDiagLogCount = new AtomicInteger(0);
+    private static final Set<Class<?>> pillDrawableClasses =
+            Collections.newSetFromMap(new ConcurrentHashMap<Class<?>, Boolean>());
+    private static final Set<Method> pillDrawMethodsHooked = new HashSet<>();
+    private static final Object PILL_HOOK_LOCK = new Object();
+    private static volatile WeakReference<View> lastRootRef = null;
 
     private static volatile List<Class<?>> uiClasses = null;
     /** (v22) Кэш полного списка классов приложения; строится только если быстрый путь ничего не нашёл. */
@@ -812,6 +844,7 @@ public class HookEntry implements IXposedHookLoadPackage {
                         new XC_MethodHook() {
                             @Override
                             protected void beforeHookedMethod(MethodHookParam param) {
+                                learnGlassDrawable();
                                 try {
                                     if (shaderDiagLogCount.incrementAndGet() <= 15) {
                                         XposedBridge.log("[TT][DIAG] RuntimeShader.setFloatUniform(4f) name="
@@ -846,6 +879,7 @@ public class HookEntry implements IXposedHookLoadPackage {
                         XposedBridge.hookMethod(m, new XC_MethodHook() {
                             @Override
                             protected void beforeHookedMethod(MethodHookParam param) {
+                                learnGlassDrawable();
                                 try {
                                     if (shaderDiagLogCount.incrementAndGet() <= 25) {
                                         StringBuilder sb = new StringBuilder("[TT][DIAG] RuntimeShader.")
@@ -928,6 +962,162 @@ public class HookEntry implements IXposedHookLoadPackage {
         }
     }
 
+    // =====================================================================
+    // (v23) Таблетки стекла у верхних панелей: поиск Drawable по стеку шейдера
+    // =====================================================================
+
+    private static boolean isIgnoredFrame(String cn) {
+        return cn.startsWith("android.") || cn.startsWith("java.") || cn.startsWith("javax.")
+                || cn.startsWith("dalvik.") || cn.startsWith("libcore.") || cn.startsWith("com.android.")
+                || cn.startsWith("androidx.") || cn.startsWith("kotlin.") || cn.startsWith("de.robv.")
+                || cn.startsWith("org.lsposed.") || cn.startsWith("LSPHooker") || cn.startsWith("J.")
+                || cn.startsWith("com.example.transparenttelegram.");
+    }
+
+    /**
+     * Вызывается из хуков RuntimeShader.setFloatUniform/setColorUniform. Шейдер стекла настраивается
+     * внутри отрисовки Drawable-фона панели, поэтому в стеке есть класс-потомок Drawable. Его имя
+     * не важно (R8): берём класс по самому стеку и глушим у него draw(Canvas) для верхних панелей.
+     */
+    private static void learnGlassDrawable() {
+        if (!REMOVE_TOP_GLASS_PILLS || !pillRemovalEnabled) return;
+        if (pillLearnBudget.decrementAndGet() < 0) return;
+        try {
+            ClassLoader cl = appClassLoader;
+            if (cl == null) return;
+            StackTraceElement[] st = new Throwable().getStackTrace();
+            boolean logIt = pillDiagLogCount.incrementAndGet() <= 6;
+            StringBuilder sb = logIt ? new StringBuilder("[TT][DIAG] shader stack:") : null;
+            int shown = 0;
+            for (StackTraceElement e : st) {
+                String cn = e.getClassName();
+                if (isIgnoredFrame(cn)) continue;
+                if (sb != null && shown++ < 10) sb.append(' ').append(cn).append('.').append(e.getMethodName());
+                Class<?> k;
+                try {
+                    k = Class.forName(cn, false, cl);
+                } catch (Throwable t) {
+                    continue;
+                }
+                if (Drawable.class.isAssignableFrom(k) && !pillDrawableClasses.contains(k)) {
+                    hookPillDrawable(k);
+                }
+            }
+            if (sb != null) XposedBridge.log(sb.toString());
+        } catch (Throwable t) {
+            XposedBridge.log("[TT] learnGlassDrawable failed: " + t);
+        }
+    }
+
+    private static void hookPillDrawable(Class<?> k) {
+        Class<?> c = k;
+        Method draw = null;
+        while (c != null && c != Drawable.class && c != Object.class) {
+            try {
+                Method m = c.getDeclaredMethod("draw", Canvas.class);
+                if (!Modifier.isAbstract(m.getModifiers())) {
+                    draw = m;
+                    break;
+                }
+            } catch (NoSuchMethodException ignored) {
+            } catch (Throwable t) {
+                break;
+            }
+            c = c.getSuperclass();
+        }
+        pillDrawableClasses.add(k);
+        if (draw == null) {
+            XposedBridge.log("[TT] pill drawable " + k.getName() + ": draw(Canvas) не найден");
+            return;
+        }
+        synchronized (PILL_HOOK_LOCK) {
+            if (!pillDrawMethodsHooked.add(draw)) {
+                scheduleInvalidatePillHosts();
+                return;
+            }
+        }
+        try {
+            draw.setAccessible(true);
+            XposedBridge.hookMethod(draw, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        Object self = param.thisObject;
+                        if (!(self instanceof Drawable)) return;
+                        // Метод мог быть найден в суперклассе -- глушим только выученные классы.
+                        if (!pillDrawableClasses.contains(self.getClass())) return;
+                        if (isTopPillHost((Drawable) self)) {
+                            param.setResult(null);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            XposedBridge.log("[TT] pill drawable hooked: " + draw.getDeclaringClass().getName()
+                    + ".draw (learned from " + k.getName() + ")");
+            scheduleInvalidatePillHosts();
+        } catch (Throwable t) {
+            XposedBridge.log("[TT] hookPillDrawable failed for " + k.getName() + ": " + t);
+        }
+    }
+
+    private static final AtomicInteger pillHostLogCount = new AtomicInteger(0);
+
+    /** true, если Drawable рисуется во View, центр которой в верхней части окна. */
+    private static boolean isTopPillHost(Drawable d) {
+        int screenH = screenHeightPx;
+        if (screenH <= 0) return false;
+        Drawable.Callback cb = d.getCallback();
+        if (!(cb instanceof View)) {
+            if (pillHostLogCount.incrementAndGet() <= 8) {
+                XposedBridge.log("[TT][DIAG] pill drawable " + d.getClass().getName()
+                        + " без View-callback (" + (cb == null ? "null" : cb.getClass().getName())
+                        + "), bounds=" + d.getBounds().toShortString());
+            }
+            return false;
+        }
+        View v = (View) cb;
+        int[] loc = new int[2];
+        v.getLocationInWindow(loc);
+        float centerY = loc[1] + v.getHeight() / 2f;
+        boolean top = centerY < screenH * PILL_TOP_FRACTION;
+        if (pillHostLogCount.incrementAndGet() <= 8) {
+            XposedBridge.log("[TT][DIAG] pill host " + v.getClass().getName() + " y=" + loc[1]
+                    + " h=" + v.getHeight() + " w=" + v.getWidth() + " drawable=" + d.getClass().getName()
+                    + " -> " + (top ? "skip" : "keep"));
+        }
+        return top;
+    }
+
+    /** После обучения перерисовываем View с выученными фонами, иначе таблетка остаётся до первой инвалидации. */
+    private static void scheduleInvalidatePillHosts() {
+        try {
+            WeakReference<View> ref = lastRootRef;
+            final View root = ref != null ? ref.get() : null;
+            if (root == null) return;
+            root.post(new Runnable() {
+                @Override
+                public void run() {
+                    invalidatePillHosts(root, 0);
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void invalidatePillHosts(View v, int depth) {
+        if (v == null || depth > 40) return;
+        try {
+            Drawable bg = v.getBackground();
+            if (bg != null && pillDrawableClasses.contains(bg.getClass())) v.invalidate();
+            if (v instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) v;
+                for (int i = 0; i < g.getChildCount(); i++) invalidatePillHosts(g.getChildAt(i), depth + 1);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     /**
      * Крайняя мера, если BLEND/PANEL-хуков всё равно не хватит: полностью отключить
      * RenderEffect стекла (блюр + тонировка целиком) на уровне RenderNode.setRenderEffect.
@@ -980,7 +1170,10 @@ public class HookEntry implements IXposedHookLoadPackage {
                 + " DEBUG_LOG_TOP_VIEWS=" + DEBUG_LOG_TOP_VIEWS
                 + " GLASS_PATCH_DRAWCOLOR=" + GLASS_PATCH_DRAWCOLOR
                 + " ENABLE_EARLY_FRAMEWORK_HOOKS=" + ENABLE_EARLY_FRAMEWORK_HOOKS
-                + " MAX_SOURCE_SCAN_ATTEMPTS=" + MAX_SOURCE_SCAN_ATTEMPTS);
+                + " MAX_SOURCE_SCAN_ATTEMPTS=" + MAX_SOURCE_SCAN_ATTEMPTS
+                + " REMOVE_TOP_GLASS_PILLS=" + REMOVE_TOP_GLASS_PILLS
+                + " pillRemovalEnabled=" + pillRemovalEnabled
+                + " PILL_TOP_FRACTION=" + PILL_TOP_FRACTION);
     }
 
     @Override
@@ -992,6 +1185,7 @@ public class HookEntry implements IXposedHookLoadPackage {
         final String packageName = lpparam.packageName;
         final ClassLoader cl = lpparam.classLoader;
         appClassLoader = cl;
+        pillRemovalEnabled = REMOVE_TOP_GLASS_PILLS && packageName.startsWith("org.telegram.messenger");
         logVersionBanner(packageName);
 
         // ---------- 1. LaunchActivity: окно ----------
@@ -1344,6 +1538,7 @@ public class HookEntry implements IXposedHookLoadPackage {
         if (root == null) {
             return;
         }
+        lastRootRef = new WeakReference<>(root);
         clearDecorScrimViews(root);
 
         root.post(new Runnable() {
