@@ -103,6 +103,13 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  *     вкладки и всё остальное не трогаются. Работает только для оригинального Telegram и беты
  *     (пакеты org.telegram.messenger*): AyuGram "идеальный", его поведение не меняется.
  *
+ *  G. (v24) По dex беты 13.4.4: таблетки рисуют Drawable-классы, наследники одного базового Drawable
+ *     (hm0 -- стеклянная таблетка с кромкой, ll25 -- блюр-фон), причём ll25 вызывается напрямую из
+ *     View.onDraw (v22, p12), без setBackground, то есть Drawable.getCallback() == null и хост-View
+ *     по callback не определить. Поэтому дополнительно выученные View-классы (те, что есть в стеке
+ *     шейдера) оборачиваются: во время их onDraw/dispatchDraw/draw в ThreadLocal лежит текущая View,
+ *     и положение таблетки определяется по ней.
+ *
  * Остальное как в v4: Theme = класс с максимумом static int-полей,
  * карта "ключ -> имя" -- static SparseArray-метод без аргументов со строкой "windowBackgroundWhite".
  *
@@ -132,7 +139,7 @@ public class HookEntry implements IXposedHookLoadPackage {
      * сразу было видно, какая именно сборка тестируется, без сверки с файлом вручную.
      * Формат свободный, главное -- чтобы отличалось от предыдущего значения.
      */
-    private static final String MODULE_VERSION = "v23 (2026-12-04: глушатся Drawable-таблетки стекла у верхних панелей чата "
+    private static final String MODULE_VERSION = "v24 (2026-12-04: таблетки, которые рисует View.onDraw без callback, определяются через \"текущую рисуемую View\"; v23: глушатся Drawable-таблетки стекла у верхних панелей чата "
             + "в оригинале и бете -- класс определяется по стеку вызова RuntimeShader, без имён R8; "
             + "AyuGram не затрагивается; v22: поиск Theme/карты ключей/SizeNotifier без привязки к пакетам)";
 
@@ -223,6 +230,11 @@ public class HookEntry implements IXposedHookLoadPackage {
     private static final Set<Method> pillDrawMethodsHooked = new HashSet<>();
     private static final Object PILL_HOOK_LOCK = new Object();
     private static volatile WeakReference<View> lastRootRef = null;
+    /** (v24) View, которая сейчас выполняет onDraw/dispatchDraw/draw (только выученные классы). */
+    private static final ThreadLocal<View> currentDrawView = new ThreadLocal<>();
+    private static final Set<Class<?>> pillViewClasses =
+            Collections.newSetFromMap(new ConcurrentHashMap<Class<?>, Boolean>());
+    private static final Set<Method> pillViewMethodsHooked = new HashSet<>();
 
     private static volatile List<Class<?>> uiClasses = null;
     /** (v22) Кэш полного списка классов приложения; строится только если быстрый путь ничего не нашёл. */
@@ -1001,6 +1013,8 @@ public class HookEntry implements IXposedHookLoadPackage {
                 }
                 if (Drawable.class.isAssignableFrom(k) && !pillDrawableClasses.contains(k)) {
                     hookPillDrawable(k);
+                } else if (View.class.isAssignableFrom(k)) {
+                    hookPillViewDraw(k, e.getMethodName());
                 }
             }
             if (sb != null) XposedBridge.log(sb.toString());
@@ -1063,25 +1077,87 @@ public class HookEntry implements IXposedHookLoadPackage {
 
     private static final AtomicInteger pillHostLogCount = new AtomicInteger(0);
 
+    /**
+     * (v24) Класс View из стека шейдера: оборачиваем её onDraw/dispatchDraw/draw, чтобы знать, какая View
+     * сейчас рисует Drawable без callback. Сама отрисовка не меняется.
+     */
+    private static void hookPillViewDraw(Class<?> k, String frameMethod) {
+        if (!"onDraw".equals(frameMethod) && !"dispatchDraw".equals(frameMethod) && !"draw".equals(frameMethod)) {
+            return;
+        }
+        Method m;
+        try {
+            m = k.getDeclaredMethod(frameMethod, Canvas.class);
+        } catch (Throwable t) {
+            return;
+        }
+        if (Modifier.isAbstract(m.getModifiers())) return;
+        pillViewClasses.add(k);
+        synchronized (PILL_HOOK_LOCK) {
+            if (!pillViewMethodsHooked.add(m)) {
+                scheduleInvalidatePillHosts();
+                return;
+            }
+        }
+        try {
+            m.setAccessible(true);
+            XposedBridge.hookMethod(m, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        param.setObjectExtra("tt_prev_view", currentDrawView.get());
+                        if (param.thisObject instanceof View) currentDrawView.set((View) param.thisObject);
+                    } catch (Throwable ignored) {
+                    }
+                }
+
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object prev = param.getObjectExtra("tt_prev_view");
+                        currentDrawView.set(prev instanceof View ? (View) prev : null);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            XposedBridge.log("[TT] pill view draw hooked: " + m.getDeclaringClass().getName() + "."
+                    + m.getName() + " (learned from " + k.getName() + ")");
+            scheduleInvalidatePillHosts();
+        } catch (Throwable t) {
+            XposedBridge.log("[TT] hookPillViewDraw failed for " + k.getName() + ": " + t);
+        }
+    }
+
+    /** Хост-View Drawable: по цепочке callback, а если там не View -- текущая рисуемая выученная View. */
+    private static View resolvePillHost(Drawable d) {
+        Drawable.Callback cb = d.getCallback();
+        int guard = 0;
+        while (cb instanceof Drawable && guard++ < 6) {
+            cb = ((Drawable) cb).getCallback();
+        }
+        if (cb instanceof View) return (View) cb;
+        return currentDrawView.get();
+    }
+
     /** true, если Drawable рисуется во View, центр которой в верхней части окна. */
     private static boolean isTopPillHost(Drawable d) {
         int screenH = screenHeightPx;
         if (screenH <= 0) return false;
-        Drawable.Callback cb = d.getCallback();
-        if (!(cb instanceof View)) {
-            if (pillHostLogCount.incrementAndGet() <= 8) {
+        View v = resolvePillHost(d);
+        if (v == null) {
+            if (pillHostLogCount.incrementAndGet() <= 12) {
+                Drawable.Callback cb = d.getCallback();
                 XposedBridge.log("[TT][DIAG] pill drawable " + d.getClass().getName()
-                        + " без View-callback (" + (cb == null ? "null" : cb.getClass().getName())
+                        + " без хост-View (callback=" + (cb == null ? "null" : cb.getClass().getName())
                         + "), bounds=" + d.getBounds().toShortString());
             }
             return false;
         }
-        View v = (View) cb;
         int[] loc = new int[2];
         v.getLocationInWindow(loc);
         float centerY = loc[1] + v.getHeight() / 2f;
         boolean top = centerY < screenH * PILL_TOP_FRACTION;
-        if (pillHostLogCount.incrementAndGet() <= 8) {
+        if (pillHostLogCount.incrementAndGet() <= 12) {
             XposedBridge.log("[TT][DIAG] pill host " + v.getClass().getName() + " y=" + loc[1]
                     + " h=" + v.getHeight() + " w=" + v.getWidth() + " drawable=" + d.getClass().getName()
                     + " -> " + (top ? "skip" : "keep"));
@@ -1109,7 +1185,10 @@ public class HookEntry implements IXposedHookLoadPackage {
         if (v == null || depth > 40) return;
         try {
             Drawable bg = v.getBackground();
-            if (bg != null && pillDrawableClasses.contains(bg.getClass())) v.invalidate();
+            if ((bg != null && pillDrawableClasses.contains(bg.getClass()))
+                    || pillViewClasses.contains(v.getClass())) {
+                v.invalidate();
+            }
             if (v instanceof ViewGroup) {
                 ViewGroup g = (ViewGroup) v;
                 for (int i = 0; i < g.getChildCount(); i++) invalidatePillHosts(g.getChildAt(i), depth + 1);
