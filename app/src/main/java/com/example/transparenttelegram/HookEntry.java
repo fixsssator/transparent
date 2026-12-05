@@ -110,6 +110,12 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  *     шейдера) оборачиваются: во время их onDraw/dispatchDraw/draw в ThreadLocal лежит текущая View,
  *     и положение таблетки определяется по ней.
  *
+ *  H. (v25) По логу v24: Drawable-таблетка (fc0/fg0) рисуется из контейнера X.V0() внутри dispatchDraw, а её
+ *     callback -- полноэкранный контейнер (y=0, h=2369), поэтому "центр хоста" всегда посередине экрана
+ *     и правило "верхняя часть" не срабатывало. Bounds таблетки лежат в координатах хоста, поэтому
+ *     положение считается как y хоста в окне + центр bounds Drawable (для обычного фона-View bounds
+ *     локальные, и результат тот же, что и раньше).
+ *
  * Остальное как в v4: Theme = класс с максимумом static int-полей,
  * карта "ключ -> имя" -- static SparseArray-метод без аргументов со строкой "windowBackgroundWhite".
  *
@@ -139,7 +145,7 @@ public class HookEntry implements IXposedHookLoadPackage {
      * сразу было видно, какая именно сборка тестируется, без сверки с файлом вручную.
      * Формат свободный, главное -- чтобы отличалось от предыдущего значения.
      */
-    private static final String MODULE_VERSION = "v24 (2026-12-04: таблетки, которые рисует View.onDraw без callback, определяются через \"текущую рисуемую View\"; v23: глушатся Drawable-таблетки стекла у верхних панелей чата "
+    private static final String MODULE_VERSION = "v25 (2026-12-04: положение таблетки = позиция хост-View + центр bounds Drawable, потому что по логу v24 хост -- полноэкранный контейнер, а таблетки лежат в его координатах; v24: таблетки, которые рисует View.onDraw без callback, определяются через \"текущую рисуемую View\"; v23: глушатся Drawable-таблетки стекла у верхних панелей чата "
             + "в оригинале и бете -- класс определяется по стеку вызова RuntimeShader, без имён R8; "
             + "AyuGram не затрагивается; v22: поиск Theme/карты ключей/SizeNotifier без привязки к пакетам)";
 
@@ -1139,27 +1145,38 @@ public class HookEntry implements IXposedHookLoadPackage {
         return currentDrawView.get();
     }
 
-    /** true, если Drawable рисуется во View, центр которой в верхней части окна. */
+    private static final Set<String> pillHostLogKeys =
+            Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+
+    /**
+     * true, если таблетка лежит в верхней части окна. Положение = y хоста в окне + центр bounds Drawable:
+     * у фона-View bounds локальные (центр = середина View), у таблеток внутри полноэкранного контейнера
+     * bounds заданы в координатах контейнера.
+     */
     private static boolean isTopPillHost(Drawable d) {
         int screenH = screenHeightPx;
         if (screenH <= 0) return false;
         View v = resolvePillHost(d);
+        Rect b = d.getBounds();
         if (v == null) {
             if (pillHostLogCount.incrementAndGet() <= 12) {
                 Drawable.Callback cb = d.getCallback();
                 XposedBridge.log("[TT][DIAG] pill drawable " + d.getClass().getName()
                         + " без хост-View (callback=" + (cb == null ? "null" : cb.getClass().getName())
-                        + "), bounds=" + d.getBounds().toShortString());
+                        + "), bounds=" + b.toShortString());
             }
             return false;
         }
         int[] loc = new int[2];
         v.getLocationInWindow(loc);
-        float centerY = loc[1] + v.getHeight() / 2f;
+        float centerY = (b != null && !b.isEmpty()) ? loc[1] + b.centerY() : loc[1] + v.getHeight() / 2f;
         boolean top = centerY < screenH * PILL_TOP_FRACTION;
-        if (pillHostLogCount.incrementAndGet() <= 12) {
-            XposedBridge.log("[TT][DIAG] pill host " + v.getClass().getName() + " y=" + loc[1]
-                    + " h=" + v.getHeight() + " w=" + v.getWidth() + " drawable=" + d.getClass().getName()
+        String key = v.getClass().getName() + "|" + d.getClass().getName() + "|" + (int) (centerY / 60f)
+                + "|" + top;
+        if (pillHostLogKeys.size() < 40 && pillHostLogKeys.add(key)) {
+            XposedBridge.log("[TT][DIAG] pill host " + v.getClass().getName() + " hostY=" + loc[1]
+                    + " hostH=" + v.getHeight() + " bounds=" + (b != null ? b.toShortString() : "null")
+                    + " centerY=" + (int) centerY + " drawable=" + d.getClass().getName()
                     + " -> " + (top ? "skip" : "keep"));
         }
         return top;
